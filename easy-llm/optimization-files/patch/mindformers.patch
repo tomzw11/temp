@@ -1,0 +1,518 @@
+diff --git a/mindformers/core/callback/callback.py b/mindformers/core/callback/callback.py
+index d64390c0a..b457a811e 100644
+--- a/mindformers/core/callback/callback.py
++++ b/mindformers/core/callback/callback.py
+@@ -54,6 +54,7 @@ from mindspore.common.api import flops_collection
+ from mindspore.communication.management import create_group, get_group_size, get_rank
+ from mindspore.parallel._auto_parallel_context import auto_parallel_context
+ from mindspore.profiler import ProfilerLevel
++from mindspore.parallel._utils import _get_parallel_mode
+ 
+ from mindformers.tools.cloud_adapter.cloud_adapter import Local2ObsMonitor
+ from mindformers.tools.logger import logger
+@@ -1422,6 +1423,22 @@ class CheckpointMonitor(ModelCheckpoint):
+                             format=self._config.format,
+                             choice_func=lambda x: self._filter_ckpt_not_save(x, self.filter_list))
+ 
++    def _check_if_skip_trainable_params(self, value):
++        """
++        Checks if a trainable parameter should be skipped based on execution mode and parameter properties.
++        """
++        is_graph_mode = context.get_context('mode') == context.GRAPH_MODE
++        in_auto_parallel = ms.get_auto_parallel_context("parallel_mode") in [
++            ms.ParallelMode.SEMI_AUTO_PARALLEL,
++            ms.ParallelMode.AUTO_PARALLEL,
++        ]
++        skip_for_parallel = is_graph_mode and in_auto_parallel and ((not value.sliced) or value.has_init)
++
++        cur_param_info = value.param_info
++        is_pipeline_shared = getattr(cur_param_info, 'is_pipeline_shared_param', False)
++
++        return skip_for_parallel or is_pipeline_shared
++
+     def save_checkpoint_network(self, cb_params):
+         """save checkpoint only network params, which is suitable for train, evaluate and predict."""
+         save_obj = cb_params.network
+@@ -1439,9 +1456,9 @@ class CheckpointMonitor(ModelCheckpoint):
+                 param_dict[param.name] = param
+             param_list = []
+             for (key, value) in param_dict.items():
+-                cur_param_info = value.param_info
+-                if hasattr(cur_param_info, 'is_pipeline_shared_param') and cur_param_info.is_pipeline_shared_param:
++                if self._check_if_skip_trainable_params(value):
+                     continue
++
+                 each_param = {"name": key}
+                 param_data = Tensor(value.data.asnumpy())
+ 
+diff --git a/mindformers/core/context/build_context.py b/mindformers/core/context/build_context.py
+index 57dcfe877..decaf3b72 100644
+--- a/mindformers/core/context/build_context.py
++++ b/mindformers/core/context/build_context.py
+@@ -70,7 +70,7 @@ class Context:
+                 self.rank_id, self.device_num = (
+                     self.parallel_opr.init_communication()
+                 )
+-            set_cpu_affinity(self.rank_id, self.device_num)
++            # set_cpu_affinity(self.rank_id, self.device_num)
+             set_ms_affinity(self.config.get('context', {}).get('affinity_cpu_list', {}))
+ 
+             self._initailed = True
+diff --git a/mindformers/experimental/infer/core/transformer.py b/mindformers/experimental/infer/core/transformer.py
+index 51eb4930b..370955fa8 100644
+--- a/mindformers/experimental/infer/core/transformer.py
++++ b/mindformers/experimental/infer/core/transformer.py
+@@ -330,7 +330,11 @@ class ParallelAttention(nn.Cell):
+         self.num_heads = self.config.num_heads
+         self.kv_num_heads = self.num_heads if config.n_kv_heads is None else config.n_kv_heads
+         self.hidden_size = self.config.hidden_size
+-        self.head_dim = divide(self.hidden_size, self.num_heads)
++        self.is_qwen3 = self.config.is_qwen3
++        if self.is_qwen3:
++            self.head_dim = self.config.head_dim
++        else:
++            self.head_dim = divide(self.hidden_size, self.num_heads)
+         self.kv_hidden_size = self.head_dim * self.kv_num_heads
+         self.n_rep = divide(self.num_heads, self.kv_num_heads)
+ 
+@@ -359,7 +363,7 @@ class ParallelAttention(nn.Cell):
+                 f"attention_type(str) should be 'self_attn' or 'cross_attn', but got {self.attn_type}")
+         self.reshape = ops.Reshape()
+         self.wo = RowParallelLinear(
+-            self.hidden_size,
++            self.head_dim * self.num_heads if self.is_qwen3 else self.hidden_size,
+             self.hidden_size,
+             input_is_parallel=True,
+             config=self.config.parallel_config,
+@@ -368,6 +372,15 @@ class ParallelAttention(nn.Cell):
+             param_init_type=self.config.param_init_dtype,
+             compute_dtype=self.config.compute_dtype,
+         )
++        if self.is_qwen3:
++            from mindformers.experimental.infer.core.norm import RMSNorm
++            self.q_norm = RMSNorm(dim=self.head_dim,
++                                  eps=config.rms_norm_eps,
++                                  compute_type=config.layernorm_compute_type)
++            self.k_norm = RMSNorm(dim=self.head_dim,
++                                  eps=config.rms_norm_eps,
++                                  compute_type=config.layernorm_compute_type)
++            self.layernorm_compute_type = config.layernorm_compute_type
+ 
+         self.is_pynative = is_pynative()
+         if self.use_flash_attention:
+@@ -448,6 +461,19 @@ class ParallelAttention(nn.Cell):
+             else:
+                 key = self.cast(self.wk(encoder_output), self.compute_dtype)
+                 value = self.cast(self.wv(encoder_output), self.compute_dtype)
++        if self.is_qwen3:
++            query = self.cast(query, self.layernorm_compute_type)
++            key = self.cast(key, self.layernorm_compute_type)
++            query_hidden_shape = (-1, self.num_heads_per_partition, self.head_dim)
++            kv_hidden_shape = (-1, self.kv_num_heads_per_partition, self.head_dim)
++            orig_q_shape = query.shape
++            orig_k_shape = key.shape
++            query = self.q_norm(self.reshape(query, query_hidden_shape))
++            key = self.k_norm(self.reshape(key, kv_hidden_shape))
++            query = self.reshape(query, orig_q_shape)
++            key = self.reshape(key, orig_k_shape)
++            query = self.cast(query, self.compute_dtype)
++            key = self.cast(key, self.compute_dtype)
+ 
+         # [B, S, H]
+         if self.use_past:
+@@ -574,7 +600,7 @@ class ParallelAttention(nn.Cell):
+         else:
+             self.wq = ColumnParallelLinear(
+                 self.hidden_size,
+-                self.hidden_size,
++                self.num_heads * self.head_dim if self.is_qwen3 else self.hidden_size,
+                 config=self.config.parallel_config,
+                 bias=self.config.qkv_has_bias,
+                 gather_output=False,
+@@ -584,7 +610,7 @@ class ParallelAttention(nn.Cell):
+             )
+             self.wk = ColumnParallelLinear(
+                 self.hidden_size,
+-                self.kv_hidden_size,
++                self.kv_num_heads * self.head_dim if self.is_qwen3 else self.kv_hidden_size,
+                 config=self.config.parallel_config,
+                 bias=self.config.qkv_has_bias,
+                 gather_output=False,
+@@ -594,7 +620,7 @@ class ParallelAttention(nn.Cell):
+             )
+             self.wv = ColumnParallelLinear(
+                 self.hidden_size,
+-                self.kv_hidden_size,
++                self.kv_num_heads * self.head_dim if self.is_qwen3 else self.kv_hidden_size,
+                 config=self.config.parallel_config,
+                 bias=self.config.qkv_has_bias,
+                 gather_output=False,
+@@ -766,7 +792,11 @@ class ParallelTransformer(nn.Cell):
+             raise NotImplementedError("For ParallelTransformer, 'drop_path_rate' is not support for now.")
+         self.config = config
+         self.post_norm = post_norm
+-        self.head_dim = config.hidden_size // config.num_heads
++        self.is_qwen3 = self.config.is_qwen3
++        if self.is_qwen3:
++            self.head_dim = self.config.head_dim
++        else:
++            self.head_dim = config.hidden_size // config.num_heads
+         self.num_layers = config.num_layers
+         self.use_past = config.use_past
+         self.is_first_iteration = True
+diff --git a/mindformers/models/llama/llama.py b/mindformers/models/llama/llama.py
+index 201a48282..0f73c54f2 100644
+--- a/mindformers/models/llama/llama.py
++++ b/mindformers/models/llama/llama.py
+@@ -85,7 +85,7 @@ class LlamaModel(LlamaPreTrainedModel):
+         self.hidden_size = config.hidden_size
+         self.num_layers = config.num_layers
+         self.n_head = config.num_heads
+-        self.head_dim = self.hidden_size // self.n_head
++        self.head_dim = config.head_dim if config.head_dim is not None else self.hidden_size // self.n_head
+         self.pad_token_id = config.pad_token_id
+         self.is_first_iteration = True
+         self.chunk_prefill = config.chunk_prefill
+@@ -258,7 +258,8 @@ class LlamaModel(LlamaPreTrainedModel):
+                                          use_3d_tensor_parallel=self.use_3d_tensor_parallel,
+                                          tp_x=self.tp_x,
+                                          tp_y=self.tp_y,
+-                                         tp_z=self.tp_z
++                                         tp_z=self.tp_z,
++                                         head_dim=config.head_dim
+                                          )
+             self.layer_setting(layer, layer_id)
+             self.layers.append(layer)
+@@ -708,7 +709,9 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
+         origin_name = weight_name
+         weight_name = weight_name.replace('embed_tokens.', 'tok_embeddings.')
+         weight_name = weight_name.replace('.self_attn.q_proj.', '.attention.wq.')
++        weight_name = weight_name.replace('.self_attn.q_norm.', '.attention.q_norm.')
+         weight_name = weight_name.replace('.self_attn.k_proj.', '.attention.wk.')
++        weight_name = weight_name.replace('.self_attn.k_norm.', '.attention.k_norm.')
+         weight_name = weight_name.replace('.self_attn.v_proj.', '.attention.wv.')
+         weight_name = weight_name.replace('.self_attn.o_proj.', '.attention.wo.')
+         weight_name = weight_name.replace('.mlp.gate_proj.', '.feed_forward.w1.')
+diff --git a/mindformers/models/llama/llama_config.py b/mindformers/models/llama/llama_config.py
+index 2bfd2c7d7..464a616b2 100644
+--- a/mindformers/models/llama/llama_config.py
++++ b/mindformers/models/llama/llama_config.py
+@@ -193,6 +193,8 @@ class LlamaConfig(PretrainedConfig):
+                  calculate_per_token_loss: bool = False,
+                  pipeline_stage: dict = None,
+                  return_hidden_states: bool = False,
++                 head_dim=128,
++                 is_qwen3=False,
+                  **kwargs):
+         """
+         Note:
+@@ -279,3 +281,7 @@ class LlamaConfig(PretrainedConfig):
+         else:
+             self.start_stage = 0
+             self.stage_num = 0
++        self.head_dim = head_dim
++        self.is_qwen3 = is_qwen3
++        if not self.is_qwen3:
++            self.head_dim = None
+diff --git a/mindformers/models/llama/llama_transformer.py b/mindformers/models/llama/llama_transformer.py
+index ff4233dc0..4a17d5ff9 100644
+--- a/mindformers/models/llama/llama_transformer.py
++++ b/mindformers/models/llama/llama_transformer.py
+@@ -137,16 +137,22 @@ class LLamaAttention(nn.Cell):
+                  use_3d_tensor_parallel=False,
+                  tp_x=1,
+                  tp_y=1,
+-                 tp_z=1
++                 tp_z=1,
++                 head_dim=None,
++                 rmsnorm_eps=1e-6,
++                 rmsnorm_compute_type=mstype.float32,
++                 rmsnorm_fused_kernel=True
+                  ):
+         super().__init__()
+         self.seq_length = seq_length
+         self.hidden_size = dim
+         self.n_head = n_heads
+-        self.head_dim = dim // n_heads
++        self.is_qwen3 = head_dim is not None
++        self.head_dim = head_dim if head_dim is not None else dim // n_heads
+         self.n_kv_head = n_heads if n_kv_heads is None else n_kv_heads
+         self.n_rep = self.n_head // self.n_kv_head
+         self.kv_dim = self.n_kv_head * self.head_dim
++        self.q_dim = self.n_head * self.head_dim
+         self.block_size = block_size
+         self.num_blocks = num_blocks
+         self.rmsnorm_compute_2d = rmsnorm_compute_2d
+@@ -261,7 +267,7 @@ class LLamaAttention(nn.Cell):
+                     self.split_qkv.shard(((dp, cp, mp, 1),))
+         else:
+             self.wq = Linear(self.hidden_size,
+-                             self.hidden_size,
++                             self.q_dim,
+                              init_method_std=init_method_std,
+                              has_bias=qkv_has_bias,
+                              compute_dtype=compute_dtype,
+@@ -278,6 +284,19 @@ class LLamaAttention(nn.Cell):
+                              has_bias=qkv_has_bias,
+                              compute_dtype=compute_dtype,
+                              param_init_type=param_init_type)
++            if self.is_qwen3:
++                self.q_norm = LlamaRMSNorm(
++                    dim=self.head_dim,
++                    eps=rmsnorm_eps,
++                    compute_type=rmsnorm_compute_type,
++                    fused_kernel=rmsnorm_fused_kernel
++                )
++                self.k_norm = LlamaRMSNorm(
++                    dim=self.head_dim,
++                    eps=rmsnorm_eps,
++                    compute_type=rmsnorm_compute_type,
++                    fused_kernel=rmsnorm_fused_kernel
++                )
+             if _get_parallel_mode() in (ParallelMode.AUTO_PARALLEL, ParallelMode.SEMI_AUTO_PARALLEL):
+                 if qkv_has_bias:
+                     if use_3d_tensor_parallel:
+@@ -303,7 +322,7 @@ class LLamaAttention(nn.Cell):
+                         self.wq.shard(((dp * cp, 1), (mp, 1)))
+                         self.wk.shard(((dp * cp, 1), (mp, 1)))
+                         self.wv.shard(((dp * cp, 1), (mp, 1)))
+-        self.wo = Linear(in_channels=self.hidden_size,
++        self.wo = Linear(in_channels=self.q_dim,
+                          out_channels=self.hidden_size,
+                          init_method_std=init_method_std,
+                          has_bias=attn_proj_has_bias,
+@@ -489,8 +508,14 @@ class LLamaAttention(nn.Cell):
+             key = self.reshape(key, (bs, seq_len, self.kv_dim))
+             value = self.reshape(value, (bs, seq_len, self.kv_dim))
+         else:
+-            query = self.cast(self.wq(x), self.dtype)  # dp, 1 -> dp, mp
+-            key = self.cast(self.wk(x), self.dtype)  # dp, 1 -> dp, mp
++            if self.is_qwen3:
++                query = self.cast(self.q_norm(self.wq(x).reshape((bs, seq_len, self.n_head, self.head_dim))),
++                                  self.dtype)  # dp, 1 -> dp, mp
++                key = self.cast(self.k_norm(self.wk(x).reshape((bs, seq_len, self.n_kv_head, self.head_dim))),
++                                self.dtype)  # dp, 1 -> dp, mp
++            else:
++                query = self.cast(self.wq(x), self.dtype)  # dp, 1 -> dp, mp
++                key = self.cast(self.wk(x), self.dtype)  # dp, 1 -> dp, mp
+             value = self.cast(self.wv(x), self.dtype)  # dp, 1 -> dp, mp
+         # key and value for current token(s)
+         if self.use_past:
+@@ -498,8 +523,12 @@ class LLamaAttention(nn.Cell):
+                                                  freqs_cis, mask, prefix_keys_values=prefix_keys_values,
+                                                  q_seq_lens=q_seq_lens)
+         else:
+-            query = self.transpose(self.reshape(query, (bs, seq_len, self.n_head, self.head_dim)), (0, 2, 1, 3))
+-            key = self.transpose(self.reshape(key, (bs, seq_len, self.n_kv_head, self.head_dim)), (0, 2, 1, 3))
++            if self.is_qwen3:
++                query = self.transpose(query, (0, 2, 1, 3))
++                key = self.transpose(key, (0, 2, 1, 3))
++            else:
++                query = self.transpose(self.reshape(query, (bs, seq_len, self.n_head, self.head_dim)), (0, 2, 1, 3))
++                key = self.transpose(self.reshape(key, (bs, seq_len, self.n_kv_head, self.head_dim)), (0, 2, 1, 3))
+             query, key = self.apply_rotary_emb(query, key, freqs_cis)  # dp, mp, cp, 1
+             # with ulysses context parallel, insert all to all before FA
+             if self.input_layout == 'TND':
+@@ -845,13 +874,14 @@ class LLamaDecodeLayer(nn.Cell):
+                  use_3d_tensor_parallel=False,
+                  tp_x=1,
+                  tp_y=1,
+-                 tp_z=1
++                 tp_z=1,
++                 head_dim=None,
+                  ):
+         super().__init__()
+         self.layer_id = layer_id
+         self.hidden_size = dim
+         self.n_head = n_heads
+-        self.head_dim = divide(self.hidden_size, self.n_head)
++        self.head_dim = head_dim if head_dim is not None else divide(self.hidden_size, self.n_head)
+         self.n_kv_head = n_heads if n_kv_heads is None else n_kv_heads
+         self.dtype = compute_dtype
+         self.is_first_iteration = True
+@@ -901,7 +931,11 @@ class LLamaDecodeLayer(nn.Cell):
+                                         use_3d_tensor_parallel=use_3d_tensor_parallel,
+                                         tp_x=tp_x,
+                                         tp_y=tp_y,
+-                                        tp_z=tp_z
++                                        tp_z=tp_z,
++                                        head_dim=head_dim,
++                                        rmsnorm_eps=norm_eps,
++                                        rmsnorm_compute_type=layernorm_compute_dtype,
++                                        rmsnorm_fused_kernel=fused_kernel
+                                         )
+ 
+         self.expert_num = 1 if moe_config is None else moe_config.expert_num
+diff --git a/mindformers/pet/models/lora.py b/mindformers/pet/models/lora.py
+index 36a10b1d3..f5bb72af6 100644
+--- a/mindformers/pet/models/lora.py
++++ b/mindformers/pet/models/lora.py
+@@ -190,5 +190,8 @@ class LoraModel(PreTrainedModel):
+     def convert_map_dict(self, source_dict, **kwargs):
+         return self.lora_model.convert_map_dict(source_dict, **kwargs)
+ 
++    def obtain_name_map(self, load_checkpoint_files):
++        return self.lora_model.obtain_name_map(load_checkpoint_files)
++
+     def construct(self, *inputs, **kwargs):
+         return self.lora_model(*inputs, **kwargs)
+diff --git a/mindformers/pet/pet_model.py b/mindformers/pet/pet_model.py
+index 6295b792b..a8985f91e 100644
+--- a/mindformers/pet/pet_model.py
++++ b/mindformers/pet/pet_model.py
+@@ -98,6 +98,9 @@ class PetModel(PreTrainedModel):
+     def convert_map_dict(self, source_dict, **kwargs):
+         return self.pet_model.convert_map_dict(source_dict, **kwargs)
+ 
++    def obtain_name_map(self, load_checkpoint_files):
++        return self.pet_model.obtain_name_map(load_checkpoint_files)
++
+     def construct(self, *inputs, **kwargs):
+         return self.pet_model(*inputs, **kwargs)
+ 
+diff --git a/mindformers/tools/utils.py b/mindformers/tools/utils.py
+index 23b38f795..ef89ea95e 100644
+--- a/mindformers/tools/utils.py
++++ b/mindformers/tools/utils.py
+@@ -1,5 +1,5 @@
+-# Copyright 2022 Huawei Technologies Co., Ltd
+-#
++# Copyright 2024 CHINA MERCHANTS BANK CO., LTD.
++# Copyright 2024 Huawei Technologies Co., Ltd
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+ # You may obtain a copy of the License at
+@@ -55,9 +55,9 @@ SAVE_WORK_PATH = '/cache/ma-user-work/rank_{}'
+ MA_OUTPUT_ROOT = '/cache/ma-user-work'
+ DEBUG_INFO_PATH = '/cache/debug'
+ PROFILE_INFO_PATH = '/cache/profile'
+-PLOG_PATH = '/root/ascend/log'
+ LOCAL_DEFAULT_PATH = os.getenv("LOCAL_DEFAULT_PATH", './output')
+-LOG_DEFAULT_PATH = "./output/log"
++PLOG_PATH = os.path.join(LOCAL_DEFAULT_PATH, "plog")
++LOG_DEFAULT_PATH = os.path.join(LOCAL_DEFAULT_PATH, "log")
+ LAST_TRANSFORM_LOCK_PATH = "/tmp/last_transform_done.lock"
+ 
+ _PROTOCOL = 'obs'
+@@ -71,6 +71,7 @@ def check_in_modelarts():
+         (bool): If it is True, it means ModelArts environment.
+     """
+     # 'KUBERNETES_PORT' in os.environ or \
++    return False
+     return 'MA_LOG_DIR' in os.environ or \
+         'MA_JOB_DIR' in os.environ or \
+         'MA_LOCAL_LOG_PATH' in os.environ or \
+diff --git a/run_mindformer.py b/run_mindformer.py
+index 9c8215416..0d72351db 100644
+--- a/run_mindformer.py
++++ b/run_mindformer.py
+@@ -1,5 +1,5 @@
+-# Copyright 2022 Huawei Technologies Co., Ltd
+-#
++# Copyright 2024 CHINA MERCHANTS BANK CO., LTD.
++# Copyright 2024 Huawei Technologies Co., Ltd
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+ # You may obtain a copy of the License at
+@@ -16,9 +16,10 @@
+ import argparse
+ import os
+ import sys
++import shutil
+ 
+ from mindformers.tools.register import MindFormerConfig, ActionDict
+-from mindformers.tools.utils import str2bool, parse_value, str2bool_or_str
++from mindformers.tools.utils import str2bool, parse_value
+ from mindformers.core.context import build_context
+ from mindformers.trainer import Trainer
+ from mindformers.tools.cloud_adapter import cloud_monitor
+@@ -31,6 +32,13 @@ SUPPORT_MULTI_MODAL_FILETYPES = {
+ }
+ 
+ 
++def str2bool_or_str(b):
++    """String convert to Bool or String."""
++    mapping = {"false": False, "true": True}
++    b_lower = b.lower()
++    return mapping.get(b_lower, b)
++
++
+ def create_multi_modal_predict_data(predict_data_list, modal_type_list):
+     """create multi-modal predict data according to the predict_data_list and modal_type_list"""
+     if not isinstance(predict_data_list, list):
+@@ -209,6 +217,12 @@ if __name__ == "__main__":
+     parser.add_argument(
+         '--do_sample', default=None, type=str2bool,
+         help='do_sample.')
++    parser.add_argument(
++        '--enable_tensorboard', default=None, type=str2bool,
++        help='enable tensorboard.')
++    parser.add_argument(
++        '--seq_length', default=None, type=int,
++        help='training sequence length.')
+ 
+     args_, rest_args_ = parser.parse_known_args()
+     rest_args_ = [i for item in rest_args_ for i in item.split("=")]
+@@ -231,6 +245,56 @@ if __name__ == "__main__":
+     else:
+         config_ = MindFormerConfig(args_.config)
+ 
++    ckpt_file_path_resume = None
++    if os.getenv('LOCAL_DEFAULT_PATH'):
++        sfs_path = os.getenv('LOCAL_DEFAULT_PATH')
++        logger.info(sfs_path)
++        if os.path.exists(os.path.join(sfs_path, 'checkpoint')):
++            sfs_ckpt_path = os.path.join(sfs_path, 'checkpoint')
++            files = os.listdir(sfs_ckpt_path)
++            for file in files:
++                if "rank" in file:
++                    ckpt_path_tmp = os.path.join(sfs_ckpt_path, file)
++                    file_tmp = os.listdir(ckpt_path_tmp)
++                    for rank_file in file_tmp:
++                        if "safetensors" in rank_file:
++                            ckpt_file_path_resume = sfs_ckpt_path
++                            break
++                else:
++                    shutil.rmtree(sfs_ckpt_path)
++                    break
++    logger.info(args_.load_checkpoint)
++    logger.info(ckpt_file_path_resume)
++    if args_.load_checkpoint and not ckpt_file_path_resume:
++        pass
++    elif ckpt_file_path_resume:
++        args_.resume_training = True
++        config_.resume_training = True
++        args_.auto_trans_ckpt = False
++        config_.auto_trans_ckpt = False
++        args_.load_checkpoint = ckpt_file_path_resume
++        config_.load_checkpoint = ckpt_file_path_resume
++    else:
++        args_.load_checkpoint = None
++
++    if args_.enable_tensorboard:
++        config_.monitor_config.monitor_on = False
++        config_.monitor_config.dump_path = os.path.join(args_.output_dir, "dump")
++        config_.tensorboard.tensorboard_dir = os.path.join(args_.output_dir, "tensorboard")
++        config_.tensorboard.log_timers_to_tensorboard = True
++        config_.tensorboard.log_loss_scale_to_tensorboard = True
++    else:
++        config_.monitor_config.monitor_on = False
++        config_.monitor_config.dump_path = os.path.join(args_.output_dir, "dump")
++        config_.tensorboard.tensorboard_dir = ""
++        config_.tensorboard.log_timers_to_tensorboard = False
++        config_.tensorboard.log_loss_scale_to_tensorboard = False
++
++    if args_.seq_length:
++        config_.model.model_config.seq_length = args_.seq_length
++    else:
++        raise ValueError(
++            "The training command does not pass seq_length parameters, please pass in the sequence length based on the length of the generated dataset")
+     if args_.device_id is not None:
+         config_.context.device_id = args_.device_id
+     if args_.device_target is not None:
+@@ -330,4 +394,5 @@ if __name__ == "__main__":
+             dist_config = dist_config[dists.pop(0)]
+         dist_config[dists.pop()] = parse_value(value)
+ 
++    print('====config', config_)
+     main(config_)

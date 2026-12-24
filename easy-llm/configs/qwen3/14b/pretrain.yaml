@@ -1,0 +1,206 @@
+auto_trans_ckpt: false
+callbacks:
+- async_save: false
+  checkpoint_format: safetensors
+  integrated_save: false
+  keep_checkpoint_max: 1
+  prefix: qwen2_5
+  remove_redundancy: true
+  save_checkpoint_steps: 5000
+  type: CheckpointMonitor
+- type: ObsMonitor
+context:
+  ascend_config:
+    precision_mode: must_keep_origin_dtype
+  device_id: 0
+  device_target: Ascend
+  jit_config:
+    jit_level: O1
+  max_call_depth: 10000
+  max_device_memory: 58GB
+  memory_optimize_level: O0
+  mode: 0
+  save_graphs: false
+  save_graphs_path: ./graph
+load_checkpoint: ''
+load_ckpt_format: safetensors
+lr_schedule:
+  learning_rate: 0.0003
+  lr_end: 0
+  total_steps: -1
+  type: CosineWithWarmUpLR
+  warmup_ratio: 0.1
+micro_batch_interleave_num: 1
+model:
+  arch:
+    type: LlamaForCausalLM
+  model_config:
+    batch_size: 1
+    bos_token_id: 151643
+    checkpoint_name_or_path: ''
+    compute_dtype: bfloat16
+    do_sample: false
+    emb_dropout_prob: 0.0
+    eos_token_id: 151645
+    extend_method: None
+    fine_grain_interleave: 1
+    head_dim: 128
+    hidden_size: 5120
+    initializer_range: 0.02
+    intermediate_size: 17408
+    is_qwen3: true
+    layernorm_compute_type: float32
+    max_decode_length: 1024
+    max_position_embedding: 40960
+    n_kv_heads: 8
+    num_heads: 40
+    num_layers: 40
+    offset: 0
+    pad_token_id: 151643
+    param_init_type: float32
+    qkv_concat: false
+    qkv_has_bias: false
+    repetition_penalty: 1.05
+    rms_norm_eps: 1.0e-06
+    rotary_dtype: float32
+    rotary_emb_base: 1000000
+    rotary_pct: 1.0
+    seq_length: 8192
+    softmax_compute_type: float32
+    theta: 1000000.0
+    tie_word_embeddings: false
+    top_k: 0
+    top_p: 0.8
+    type: LlamaConfig
+    use_flash_attention: true
+    use_past: false
+    use_past_shard: false
+    vocab_size: 151936
+monitor_config:
+  device_local_norm_format:
+  - log
+  - tensorboard
+  dump_path: ./dump
+  invert: false
+  local_loss_format:
+  - log
+  - tensorboard
+  local_norm_format:
+  - log
+  - tensorboard
+  monitor_on: false
+  optimizer_state_format: null
+  print_struct: false
+  step_interval: 1
+  target:
+  - layers.0
+  - layers.1
+  throughput_baseline: null
+  weight_state_format: null
+only_save_strategy: false
+optimizer:
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+  learning_rate: 1.0e-06
+  type: AdamW
+  weight_decay: 0.01
+output_dir: ./output
+parallel:
+  enable_alltoall: false
+  enable_parallel_optimizer: true
+  full_batch: true
+  gradients_mean: false
+  parallel_mode: 1
+  parallel_optimizer_config:
+    gradient_accumulation_shard: false
+    parallel_optimizer_threshold: 64
+  search_mode: sharding_propagation
+  strategy_ckpt_config:
+    only_trainable_params: false
+  strategy_ckpt_save_file: ./ckpt_strategy.ckpt
+parallel_config:
+  context_parallel: 1
+  data_parallel: 2
+  gradient_aggregation_group: 4
+  micro_batch_num: 64
+  model_parallel: 2
+  pipeline_stage: 4
+  use_seq_parallel: true
+  vocab_emb_dp: false
+recompute_config:
+  mp_comm_recompute: false
+  parallel_optimizer_comm_recompute: false
+  recompute:
+  - 8
+  - 2
+  - 2
+  - 2
+  recompute_slice_activation: false
+  select_recompute:
+    feed_forward\.mul:
+    - 11
+    - 13
+    - 13
+    - 11
+    feed_forward\.w1\.activation\.silu:
+    - 11
+    - 13
+    - 13
+    - 11
+    feed_forward\.w1\.reshape:
+    - 11
+    - 13
+    - 13
+    - 11
+    feed_forward\.w2\.reshape:
+    - 11
+    - 13
+    - 13
+    - 11
+resume_training: false
+run_mode: train
+runner_config:
+  batch_size: 1
+  epochs: 2
+  gradient_accumulation_steps: 1
+  sink_mode: true
+  sink_size: 1
+runner_wrapper:
+  max_grad_norm: 1.0
+  scale_sense:
+    loss_scale_value: 4096
+    scale_factor: 1
+    scale_window: 100000
+    type: DynamicLossScaleUpdateCell
+  type: MFTrainOneStepCell
+  use_clip_grad: true
+seed: 42
+tensorboard:
+  log_loss_scale_to_tensorboard: false
+  log_timers_to_tensorboard: false
+  tensorboard_dir: ''
+  tensorboard_queue_size: 10
+train_dataset: &id001
+  batch_size: 1
+  data_loader:
+    dataset_dir: ''
+    shuffle: false
+    type: MindDataset
+  drop_remainder: true
+  input_columns:
+  - input_ids
+  num_parallel_workers: 8
+  numa_enable: false
+  prefetch_size: 1
+  python_multiprocessing: false
+  repeat: 1
+train_dataset_task:
+  dataset_config: *id001
+  type: CausalLanguageModelDataset
+trainer:
+  model_name: qwen2_5_14b
+  type: CausalLanguageModelingTrainer
+transform_process_num: 8
+use_parallel: true

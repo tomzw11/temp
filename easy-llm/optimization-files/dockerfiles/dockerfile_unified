@@ -1,0 +1,204 @@
+FROM registry.cn-hangzhou.aliyuncs.com/acs/ubuntu:22.04 as builder
+
+ARG PYTHONPATH_PREFIX=/usr/local/python3.10.14
+ARG CANN_PREFIX=/usr/local/Ascend
+ARG ASCEND_TOOLKIT_HOME=$CANN_PREFIX/ascend-toolkit/latest
+
+# 非交互式安装
+ENV DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /tmp
+
+COPY requirements.txt /tmp/
+
+# 安装基础依赖包
+RUN sed -i "s@http://ports.ubuntu.com@https://mirrors.tuna.tsinghua.edu.cn@g" /etc/apt/sources.list && \
+    apt-get -o "Acquire::https::Verify-Peer=false" update && \
+    apt-get -o "Acquire::https::Verify-Peer=false" install -y --no-install-recommends ca-certificates && \
+    apt-get -o "Acquire::https::Verify-Peer=false" install -y --no-install-recommends --fix-missing gawk \
+    bison make sudo bzip2 pkg-config tar numactl libtool  libzip-dev libopenblas-dev libblas3 \
+    liblapack3 build-essential autoconf \
+    gcc g++ python3-dev tcl patch libnuma-dev vim cmake tree pkg-config unzip libspdlog-dev git \
+    net-tools lsof iputils-ping openssh-server nginx pciutils flex ca-certificates apt-utils lzma liblzma-dev \
+    libssl-dev htop libcurl4-openssl-dev libexpat1-dev gettext automake libtool build-essential \
+    libgmp-dev libmpfr-dev liblapack-dev libblas-dev gfortran libhdf5-dev libmpc-dev zlib1g-dev \
+    libbz2-dev libssl-dev libncurses5-dev libsqlite3-dev libreadline-dev tk-dev libgdbm-dev \
+    libdb-dev libxml2 libfreetype6-dev libpng-dev libgl1-mesa-glx bc libpcap-dev xz-utils git-lfs less \
+    wget zip curl unzip libexpat1-dev liblzma-dev libffi-dev libc6-dev &&  \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+#安装python
+RUN cd /tmp/ && wget https://mirrors.huaweicloud.com/python/3.10.14/Python-3.10.14.tgz --no-check-certificate
+RUN cd /tmp/ && tar -xzf Python-3.10.14.tgz
+RUN cd /tmp/Python-3.10.14/ && ls && ./configure --prefix=$PYTHONPATH_PREFIX \
+--enable-shared --with-ensurepip=install --enable-loadable-sqlite-extensions --enable-optimizations && make -j32 && \
+make install
+
+#配置python并设置pip版本为24.0
+ENV PATH=$PYTHONPATH_PREFIX/bin:$PATH
+ENV LD_PRELOAD=$PYTHONPATH_PREFIX/lib/libpython3.10.so.1.0:$LD_PRELOAD
+RUN ln -s $PYTHONPATH_PREFIX/bin/python3 /usr/bin/python && ln -s $PYTHONPATH_PREFIX/bin/pip3 /usr/bin/pip
+
+RUN pip config set global.index-url https://mirrors.aliyun.com/pypi/simple && \
+    pip config set install.trusted-host mirrors.aliyun.com && \
+    pip install --upgrade pip==24.0
+
+#安装python依赖包
+RUN pip install attrs numpy==1.21.2 decorator sympy cffi pyyaml pathlib2 psutil protobuf \
+    scipy==1.10.1 requests absl-py gnureadline word2number jsonlines
+
+#安装CANN包
+RUN cd /tmp/ && wget https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%208.1.RC1/\
+Ascend-cann-toolkit_8.1.RC1_linux-aarch64.run --no-check-certificate && \
+bash ./Ascend-cann-toolkit*.run --quiet --install --install-path=$CANN_PREFIX --install-for-all && \
+wget https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%208.1.RC1/\
+Ascend-cann-kernels-910b_8.1.RC1_linux-aarch64.run --no-check-certificate && \
+bash ./Ascend-cann-kernels*.run --quiet --install --install-path=$CANN_PREFIX
+
+#安装MindSpore包
+RUN cd /tmp/ && wget https://repo.mindspore.cn/mindspore/mindspore/version/202505/20250516/\
+r2.6_20250516203817_6cd05491403ab99fe9f19d450268f3171d635d92_newest/unified/aarch64/\
+mindspore-2.6.0-cp310-cp310-linux_aarch64.whl --no-check-certificate
+RUN pip install mindspore*.whl
+
+#安装依赖包modelarts与mindformers ModelArts moxing包依赖pip==24.0
+RUN cd /tmp/ && pip install -r requirements.txt && pip install pip==24.0
+
+#安装vllm
+RUN cd /tmp/ && \
+wget https://mirrors.aliyun.com/pypi/packages/62/f0/4683ba767e1116f59678784ca620cea282293fead60b3056219004c8ccd0/\
+vllm-0.6.6.post1.tar.gz --no-check-certificate && \
+tar -xvf vllm-0.6.6.post1.tar.gz && cd vllm-0.6.6.post1 && export VLLM_TARGET_DEVICE=empty && pip install .
+
+#安装vllm-mindspore
+RUN cd /tmp/ && git clone https://gitee.com/china-merchants-bank-AiLab/easy-llm.git
+RUN cd /tmp/ && git clone https://gitee.com/mindspore/vllm-mindspore.git
+RUN cd /tmp/vllm-mindspore && git reset --hard ecf6bcb9
+RUN cd /tmp/vllm-mindspore && git apply /tmp/cmb/patch/vllm_mindspore.patch
+RUN cd /tmp/vllm-mindspore && pip install .
+
+FROM registry.cn-hangzhou.aliyuncs.com/acs/ubuntu:22.04
+
+ARG PYTHONPATH_PREFIX=/usr/local/python3.10.14
+
+ARG CANN_PREFIX=/usr/local/Ascend
+
+ARG ASCEND_TOOLKIT_HOME=$CANN_PREFIX/ascend-toolkit/latest
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 安装基础依赖包
+RUN sed -i "s@http://ports.ubuntu.com@https://mirrors.tuna.tsinghua.edu.cn@g" /etc/apt/sources.list && \
+    apt-get -o "Acquire::https::Verify-Peer=false" update && \
+    apt-get -o "Acquire::https::Verify-Peer=false" install -y --no-install-recommends ca-certificates && \
+    apt-get -o "Acquire::https::Verify-Peer=false" install -y --no-install-recommends --fix-missing gawk \
+    bison make sudo bzip2 pkg-config tar numactl libtool  libzip-dev libopenblas-dev libblas3 liblapack3 \
+    build-essential autoconf \
+    gcc g++ python3-dev tcl patch libnuma-dev vim cmake tree pkg-config unzip libspdlog-dev git \
+    net-tools lsof iputils-ping openssh-server nginx pciutils flex ca-certificates apt-utils lzma liblzma-dev \
+    libssl-dev htop libcurl4-openssl-dev libexpat1-dev gettext automake libtool build-essential libgmp-dev libmpfr-dev \
+    liblapack-dev libblas-dev gfortran libhdf5-dev libmpc-dev zlib1g-dev libbz2-dev libssl-dev libncurses5-dev \
+    libsqlite3-dev libreadline-dev tk-dev libgdbm-dev  libdb-dev libxml2 libfreetype6-dev libpng-dev \
+    libgl1-mesa-glx bc libpcap-dev xz-utils git-lfs less wget zip curl unzip libexpat1-dev liblzma-dev \
+    libffi-dev libc6-dev && apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# 适配MA环境执行下述命令
+RUN default_user=$(getent passwd 1000 | awk -F ':' '{print $1}') || echo "uid: 1000 does not exist" && \
+ default_group=$(getent group 100 | awk -F ':' '{print $1}') || echo "gid: 100 does not exist" && \
+ if [ ! -z ${default_user} ]; then \
+ userdel -r ${default_user}; \
+ fi && \
+ if [ ! -z ${default_group} ]; then \
+ groupdel -f ${default_group}; \
+ fi
+
+RUN groupadd -g 100 ma-group  && useradd -d /home/ma-user/cmb -m -u 1000 -g 100 -s /bin/bash ma-user && \
+    chmod o+w /usr/local/
+
+COPY --chown=ma-user:ma-group --from=builder $PYTHONPATH_PREFIX $PYTHONPATH_PREFIX
+COPY --chown=ma-user:ma-group --from=builder $CANN_PREFIX $CANN_PREFIX
+COPY --chown=ma-user:ma-group --from=builder $ASCEND_TOOLKIT_HOME $ASCEND_TOOLKIT_HOME
+
+# 非MA环境root用户
+# COPY --from=builder $PYTHONPATH_PREFIX $PYTHONPATH_PREFIX
+# COPY --from=builder $CANN_PREFIX $CANN_PREFIX
+# COPY --from=builder $ASCEND_TOOLKIT_HOME $ASCEND_TOOLKIT_HOME
+
+RUN ln -s $PYTHONPATH_PREFIX/bin/python3 /usr/bin/python && ln -s $PYTHONPATH_PREFIX/bin/pip3 /usr/bin/pip
+RUN chown ma-user:ma-group /usr/bin/python /usr/bin/pip
+
+#清理环境
+RUN rm -rf /tmp/*
+
+#设置默认用户与默认工作目录
+USER ma-user
+WORKDIR /home/ma-user/cmb
+ENV ASCEND_TOOLKIT_HOME=$CANN_PREFIX/ascend-toolkit/latest
+
+ENV PATH=$PYTHONPATH_PREFIX/bin:$PATH
+
+ENV LD_PRELOAD=$PYTHONPATH_PREFIX/lib/libpython3.10.so.1.0:$LD_PRELOAD
+
+ENV LD_LIBRARY_PATH=$CANN_PREFIX/driver/lib64:$CANN_PREFIX/driver/lib64/common:$CANN_PREFIX/driver/lib64/driver:\
+$CANN_PREFIX/driver/tools/hccn_tool/
+
+ENV LD_LIBRARY_PATH=${ASCEND_TOOLKIT_HOME}/lib64:${ASCEND_TOOLKIT_HOME}/lib64/plugin/opskernel:\
+${ASCEND_TOOLKIT_HOME}/lib64/plugin/nnengine:\
+${ASCEND_TOOLKIT_HOME}/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/$(arch):$LD_LIBRARY_PATH
+
+ENV LD_LIBRARY_PATH=${ASCEND_TOOLKIT_HOME}/tools/aml/lib64:${ASCEND_TOOLKIT_HOME}/tools/aml/lib64/plugin:\
+$LD_LIBRARY_PATH
+
+ENV PYTHONPATH=/home/ma-user/cmb/mindrlhf:/home/ma-user/cmb/mindformers:${ASCEND_TOOLKIT_HOME}/python/site-packages:\
+${ASCEND_TOOLKIT_HOME}/opp/built-in/op_impl/ai_core/tbe:$PYTHONPATH
+
+ENV PATH=${ASCEND_TOOLKIT_HOME}/bin:${ASCEND_TOOLKIT_HOME}/compiler/ccec_compiler/bin:\
+${ASCEND_TOOLKIT_HOME}/tools/ccec_compiler/bin:$PATH
+
+ENV ASCEND_AICPU_PATH=${ASCEND_TOOLKIT_HOME}
+ENV ASCEND_OPP_PATH=${ASCEND_TOOLKIT_HOME}/opp
+ENV TOOLCHAIN_HOME=${ASCEND_TOOLKIT_HOME}/toolkit
+ENV ASCEND_HOME_PATH=${ASCEND_TOOLKIT_HOME}
+ENV PYTHONUNBUFFERED=1
+ENV vLLM_MODEL_BACKEND=MindFormers
+ENV vLLM_MODEL_MEMORY_USE_GB=40
+ENV HCCL_EXEC_TIMEOUT=7200
+ENV MS_JIT_MODULES=vllm_mindspore,research
+ENV MINDRLHF_PATH=/home/ma-user/cmb/mindrlhf
+ENV MINDFORMERS_PATH=/home/ma-user/cmb/mindformers/run_mindformer.py
+
+#安装cmb
+RUN cd /home/ma-user/cmb/ && git clone https://gitee.com/china-merchants-bank-AiLab/easy-llm.git
+RUN cd /home/ma-user/cmb/ && git clone https://gitee.com/mindspore/mindformers.git
+RUN cd /home/ma-user/cmb/mindformers && git reset --hard 06e1af77d14e0b34bc1a4071bbae40de946bea26
+RUN cd /home/ma-user/cmb/mindformers && git apply /home/ma-user/cmb/cmb/patch/mindformers.patch
+
+RUN cd /home/ma-user/cmb/ && git clone https://gitee.com/mindspore/mindrlhf.git
+RUN cd /home/ma-user/cmb/mindrlhf && git reset --hard 0a5ccadc324493978105f29f9d30919b49b89981
+RUN cd /home/ma-user/cmb/mindrlhf && git apply /home/ma-user/cmb/cmb/patch/mindrlhf.patch
+
+RUN cd /home/ma-user/cmb/ && git clone https://openi.pcl.ac.cn/OpenI/MSAdapter msadapter
+RUN cd /home/ma-user/cmb/msadapter && git reset --hard 53f7d93eaf181efabb7ce6eadbefe6977ecacb3c
+
+RUN pip config set global.index-url https://mirrors.aliyun.com/pypi/simple && \
+    pip config set install.trusted-host mirrors.aliyun.com
+#安装AISbench-benchmark
+RUN cd /home/ma-user/cmb && git clone https://gitee.com/aisbench/benchmark.git
+RUN cd /home/ma-user/cmb/benchmark && git reset --hard cb9bdf9b278650cbe09d039e37308e8c310bb006
+RUN cd /home/ma-user/cmb/benchmark && pip install -e ./
+RUN cd /home/ma-user/cmb/benchmark && pip install -r requirements/api.txt
+RUN cd /home/ma-user/cmb/benchmark && pip install -r requirements/extra.txt
+RUN mv /home/ma-user/cmb/benchmark/ais_bench_benchmark.egg-info/ $PYTHONPATH_PREFIX/lib/python3.10/site-packages/
+
+RUN chown -R ma-user:ma-group /home/ma-user/cmb
+
+#给mindformers和transformers打patch
+RUN mv /home/ma-user/cmb/cmb/patch/image_transforms.py \
+    /usr/local/python3.10.14/lib/python3.10/site-packages/transformers/image_transforms.py
+
+#设置终端颜色
+RUN echo 'export CC=/usr/bin/gcc' >> ~/.bashrc && \
+    echo 'export CXX=/usr/bin/g++' >> ~/.bashrc && \
+    echo 'export TMOUT=300000000000' >> ~/.bashrc
